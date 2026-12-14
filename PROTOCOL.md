@@ -27,16 +27,22 @@ Three mainnet policies can be read without reinterpreting historical reports:
 
 - No `minerSharePolicy`: the historical half-of-post-owner-cut calculation.
 - `fixed-41-percent-v1`: the historical explicit `minerShare: "0.41"` policy.
-- `chain-miner-emission-v1`: the new Etao-aware policy, with public
-  `emissionEvidence: {schema: "everyframe.emission.samples.v1", samples: [...]}`.
+- `chain-miner-emission-v1` uses public emission samples from finalized blocks.
 
-The new policy includes exactly one sample per block in `[startBlock,endBlock)`,
-in order. Each is `[alphaOutRao, weights]`, where `weights` is the five-slot
-`[burn,recycle,owner,validator,miner]` vector as canonical decimal strings in
-u64::MAX parts. This avoids JSON/JavaScript precision loss. A block's observed
-integer `SubnetAlphaOutEmission` is paired with the parent block's
-`SubnetEmissionWeights`: coinbase runs during on_initialize, before extrinsics.
-There is no fallback from missing/invalid chain evidence to 41%, 33% or zero.
+Each window contains one sample per block in `[startBlock,endBlock)`, in order.
+Without Gamma allocations the evidence keeps the historical
+`everyframe.emission.samples.v1` schema and `[alphaOutRao, weights]` samples.
+If any block has Gamma allocations, the schema is `everyframe.emission.samples.v2`.
+Only those samples with allocations gain a third field, an ordered list of
+`[targetNetuid, shareParts]` pairs with unique, strictly increasing target IDs.
+
+The five weights `[burn,recycle,owner,validator,miner]` and all Gamma shares are
+canonical decimal strings in u64::MAX parts. Their combined sum must equal
+u64::MAX exactly. Both `SubnetEmissionWeights` and `SubnetGammaEmission` come
+from the parent of the block supplying `SubnetAlphaOutEmission`. Validators
+reconstruct and compare the full evidence at the finalized hashes. They use the
+original miner slot directly, without rescaling it by the remaining base shares.
+Missing or invalid evidence blocks signing.
 
 Reconstruct each conservative miner credit as:
 `floor(alphaOutRao * floor(minerParts * 2^32 / (2^64-1)) / 2^32)`.

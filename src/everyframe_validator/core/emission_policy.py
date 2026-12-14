@@ -12,19 +12,40 @@ import re
 
 CHAIN_SHARE_POLICY = 'chain-miner-emission-v1'
 EVIDENCE_SCHEMA = 'everyframe.emission.samples.v1'
+GAMMA_SCHEMA = 'everyframe.emission.samples.v2'
+GAMMA_STORAGE = 'SubnetGammaEmission'
 WEIGHT_ONE = (1 << 64) - 1
 FIXED_ONE = 1 << 32
 MAX_SAMPLES = 1000
 DECIMAL = re.compile(r'0|[1-9][0-9]{0,19}')
 
 
-def parse_weights(value):
+def gamma_total(shares):
+    """Gamma is separate storage, in the same u64::MAX units as the vector."""
+    if not isinstance(shares, list) or not shares:
+        raise ValueError('invalid_gamma_emission')
+    total, previous = 0, -1
+    for entry in shares:
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError('invalid_gamma_emission')
+        target, raw = entry
+        if (type(target) is not int or not previous < target <= 65535
+                or not isinstance(raw, str) or not DECIMAL.fullmatch(raw)
+                or not 0 < int(raw) <= WEIGHT_ONE):
+            raise ValueError('invalid_gamma_emission')
+        previous = target
+        total += int(raw)
+    return total
+
+
+def parse_weights(value, gamma=None):
     if (not isinstance(value, list) or len(value) != 5 or any(
             not isinstance(v, str) or not DECIMAL.fullmatch(v) or int(v) > WEIGHT_ONE
             for v in value)):
         raise ValueError('invalid_emission_weight_vector')
     weights = [int(v) for v in value]
-    if (sum(weights) != WEIGHT_ONE or weights[0] or weights[1]
+    extra = 0 if gamma is None else gamma_total(gamma)
+    if (sum(weights) + extra != WEIGHT_ONE or weights[0] or weights[1]
             or weights[2] > WEIGHT_ONE * 33 // 100
             or weights[3] > WEIGHT_ONE // 2
             or weights[4] < WEIGHT_ONE * 33 // 100):
@@ -41,18 +62,25 @@ def credit_rao(alpha_out, weights):
 
 def summarize(evidence, period):
     if (not isinstance(evidence, dict) or set(evidence) != {'schema', 'samples'}
-            or evidence['schema'] != EVIDENCE_SCHEMA or type(period) is not int
+            or evidence['schema'] not in (EVIDENCE_SCHEMA, GAMMA_SCHEMA) or type(period) is not int
             or not 2 <= period <= MAX_SAMPLES or not isinstance(evidence['samples'], list)
             or len(evidence['samples']) != period):
         raise ValueError('invalid_emission_evidence')
     total, miner = 0, 0
+    has_gamma = False
     for sample in evidence['samples']:
-        if not isinstance(sample, list) or len(sample) != 2:
+        if not isinstance(sample, list) or len(sample) not in (2, 3):
             raise ValueError('invalid_emission_sample')
-        rate, raw = sample
-        weights = parse_weights(raw)
+        rate, raw = sample[:2]
+        if len(sample) == 3:
+            if sample[2] is None:
+                raise ValueError('invalid_gamma_emission')
+            has_gamma = True
+        weights = parse_weights(raw, sample[2] if len(sample) == 3 else None)
         miner += credit_rao(rate, weights)
         total += rate
+    if has_gamma != (evidence['schema'] == GAMMA_SCHEMA):
+        raise ValueError('invalid_emission_evidence_schema')
     if total <= 0 or miner <= 0:
         raise ValueError('no_positive_chain_miner_pool')
     return total, miner
@@ -68,24 +96,43 @@ def validate_evidence(artifact):
     return Fraction(miner, total)
 
 
+def chain_sample(rate, weights, gamma):
+    if (not isinstance(weights, list) or len(weights) != 5
+            or any(type(v) is not int or not 0 <= v <= WEIGHT_ONE for v in weights)):
+        raise ValueError('chain_emission_vector_unavailable')
+    if not isinstance(gamma, list) or any(
+            not isinstance(pair, (list, tuple)) or len(pair) != 2
+            or type(pair[1]) is not int for pair in gamma):
+        raise ValueError('invalid_chain_gamma_emission')
+    sample = [rate, list(map(str, weights))]
+    if gamma:
+        sample.append([[target, str(share)] for target, share in gamma])
+    return sample
+
+
+def evidence_for(samples, period):
+    # Keep historical no-Gamma artifacts byte-for-byte identical.
+    schema = GAMMA_SCHEMA if any(len(s) == 3 for s in samples) else EVIDENCE_SCHEMA
+    evidence = {'schema': schema, 'samples': samples}
+    summarize(evidence, period)
+    return evidence
+
+
 def expand_history(start, end, history):
     """Expand validated changed-state records, applying the parent vector first."""
-    if start - 1 not in history or set(history[start - 1]) != {'rate', 'weights'}:
+    if start - 1 not in history or set(history[start - 1]) not in ({'rate', 'weights'}, {'rate', 'weights', 'gamma'}):
         raise ValueError('missing_initial_emission_history')
     state = dict(history[start - 1])
     samples = []
     for block in range(start, end):
-        parent_weights = state['weights']
+        # Both allocations come from b-1, even when they change together.
+        parent_weights, parent_gamma = state['weights'], state.get('gamma', [])
         state.update(history.get(block, {}))
         weights = state['weights']
         if not isinstance(weights, list) or any(type(v) is not int for v in weights):
             raise ValueError('chain_emission_vector_unavailable')
-        value = [state['rate'], list(map(str, parent_weights))]
-        credit_rao(value[0], parse_weights(value[1]))
-        samples.append(value)
-    evidence = {'schema': EVIDENCE_SCHEMA, 'samples': samples}
-    summarize(evidence, end - start)
-    return evidence
+        samples.append(chain_sample(state['rate'], parent_weights, parent_gamma))
+    return evidence_for(samples, end - start)
 
 
 async def collect_points(client, keys, start, end, first_hash):
@@ -99,7 +146,7 @@ async def collect_points(client, keys, start, end, first_hash):
             result = await raw.rpc_request('state_queryStorageAt', [list(keys), block_hash])
         if (not isinstance(result, list) or len(result) != 1 or not isinstance(result[0], dict)
                 or set(result[0]) != {'block', 'changes'} or result[0]['block'] != block_hash
-                or not isinstance(result[0]['changes'], list) or len(result[0]['changes']) != 2):
+                or not isinstance(result[0]['changes'], list) or len(result[0]['changes']) != len(keys)):
             raise ValueError('incomplete_emission_point_history')
         return block, result[0]
 
@@ -137,8 +184,13 @@ async def collect_history(client, netuid, start, end):
         raise ValueError('emission_window_spans_runtime_upgrade')
     names = ('SubnetAlphaOutEmission', 'SubnetEmissionWeights')
     entries = {name: codec.storage_entry('SubtensorModule', name) for name in names}
-    keys = {'0x' + codec.storage_key(entries[name], [netuid]).hex(): name for name in names}
-    if len(keys) != 2:
+    from bittensor._transport.errors import StorageFunctionNotFound
+    try:
+        entries[GAMMA_STORAGE] = codec.storage_entry('SubtensorModule', GAMMA_STORAGE)
+    except StorageFunctionNotFound:
+        pass  # Older runtime metadata only exposes the five base shares.
+    keys = {'0x' + codec.storage_key(entry, [netuid]).hex(): name for name, entry in entries.items()}
+    if len(keys) != len(entries):
         raise ValueError('invalid_emission_storage_metadata')
     from bittensor._transport.errors import SubstrateRequestException
     known = {first_hash: start - 1, last_hash: end - 1}
@@ -182,7 +234,7 @@ async def collect_history(client, netuid, start, end):
     history, previous = {}, start - 2
     for group in groups:
         if (not isinstance(group, dict) or set(group) != {'block', 'changes'}
-                or not isinstance(group['changes'], list) or not 1 <= len(group['changes']) <= 2):
+                or not isinstance(group['changes'], list) or not 1 <= len(group['changes']) <= len(keys)):
             raise ValueError('invalid_emission_storage_history')
         block_hash = group['block']
         if block_hash in known:
@@ -202,14 +254,23 @@ async def collect_history(client, netuid, start, end):
             if not isinstance(change, list) or len(change) != 2:
                 raise ValueError('invalid_emission_storage_change')
             key, value = change
-            if (not isinstance(key, str) or key not in keys
-                    or not isinstance(value, str) or not re.fullmatch(r'0x(?:[a-fA-F0-9]{2})*', value)):
+            if not isinstance(key, str) or key not in keys:
                 raise ValueError('invalid_emission_storage_change')
             name = keys[key]
-            field = 'rate' if name == names[0] else 'weights'
+            field = {names[0]: 'rate', names[1]: 'weights', GAMMA_STORAGE: 'gamma'}[name]
             if field in changes:
                 raise ValueError('duplicate_emission_storage_change')
-            changes[field] = decode_storage_value(codec, entries[name], bytes.fromhex(value[2:]))
+            if field == 'gamma' and value is None:
+                # ValueQuery defaults to an empty list for unset storage.
+                changes[field] = []
+            elif not isinstance(value, str) or not re.fullmatch(r'0x(?:[a-fA-F0-9]{2})*', value):
+                raise ValueError('invalid_emission_storage_change')
+            else:
+                changes[field] = decode_storage_value(codec, entries[name], bytes.fromhex(value[2:]))
+        if block == start - 1:
+            if len(changes) != len(entries):
+                raise ValueError('missing_initial_emission_history')
+            changes.setdefault('gamma', [])
         history[block] = changes
     return expand_history(start, end, history)
 
@@ -236,9 +297,11 @@ async def collect_evidence(client, netuid, start, end):
         if (not isinstance(raw, list) or len(raw) != 5
                 or any(type(v) is not int or not 0 <= v <= WEIGHT_ONE for v in raw)):
             raise ValueError('chain_emission_vector_unavailable')
-        value = [rate, [str(v) for v in raw]]
-        credit_rao(rate, parse_weights(value[1]))
-        return value
+        gamma = []
+        if sum(raw) < WEIGHT_ONE:
+            async with gate:
+                gamma = await client.query(('SubtensorModule', GAMMA_STORAGE), [netuid], block=block - 1)
+        return chain_sample(rate, raw, gamma)
 
     tasks = [asyncio.create_task(sample(block)) for block in range(start, end)]
     try:
@@ -250,9 +313,7 @@ async def collect_evidence(client, netuid, start, end):
             if not task.done():
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    evidence = {'schema': EVIDENCE_SCHEMA, 'samples': samples}
-    summarize(evidence, end - start)
-    return evidence
+    return evidence_for(samples, end - start)
 
 
 async def verify_chain_evidence(client, artifact):

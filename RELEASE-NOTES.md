@@ -1,3 +1,40 @@
+# EveryFrame Validator 0.8.7
+
+**SN117 validators should upgrade now.** Earlier versions reject signed
+reports that include Gamma allocations and can miss weight submissions.
+
+- Verify Gamma allocations and the base emission shares together against
+  finalized chain history. The miner share stays unchanged.
+- Process epochs that span a change in the split and continue to verify
+  historical reports without Gamma.
+
+## Upgrade an existing Python installation
+
+Activate the Python environment used by your validator, then run
+
+```bash
+python -m pip install --upgrade https://github.com/everyframe-studio/everyframe-validator/releases/download/v0.8.7/everyframe_validator-0.8.7-py3-none-any.whl
+everyframe-validator --version
+everyframe-validator doctor --state-dir ./state/mainnet117 --check-emissions
+```
+
+Use your existing state directory if it differs from the example. Confirm
+version `0.8.7` and check the feed and emission history results. Restart your
+existing service once. Keep the same hotkey, wallet, state and journal.
+Do not rerun `init` or start a second validator.
+
+Signing behavior is unchanged from 0.8.6. If upgrading from 0.8.5 or earlier,
+review the saved command before restarting. Services using `--submit` can
+sign without renewing a local grant. To retain grant limits, include
+`--require-authorization` alongside `--submit`.
+
+## Docker
+
+Use `ghcr.io/everyframe-studio/everyframe-validator:v0.8.7` with the existing
+state and wallet mounts. Hosts with automatic updates enabled on 0.8.6 can
+use the existing updater. Hosts on 0.8.5 or earlier should follow the
+[manual upgrade instructions](https://github.com/everyframe-studio/everyframe-validator/blob/v0.8.7/AUTO-UPDATE.md).
+
 # EveryFrame Validator 0.8.6
 
 - Enable signing with `run --submit` alone. Existing services with that flag

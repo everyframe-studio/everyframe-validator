@@ -7,7 +7,13 @@ provider API keys, GPU, Phala account, or miner TEE is required.
 
 ## Release status
 
-In **0.8.6**, [`run --submit`](#explicit-signing) enables weight submissions
+**Upgrade to 0.8.7 for SN117.** Validators now verify the Gamma allocation
+alongside the base emission shares. Earlier versions reject reports from
+epochs that include Gamma and cannot submit the associated weights.
+Follow the [upgrade instructions](RELEASE-NOTES.md) and keep your existing
+wallet, state directory and journal.
+
+Since **0.8.6**, [`run --submit`](#explicit-signing) enables weight submissions
 without a separate `authorize` command. **Existing services with `--submit` resume
 signing on restart even if their previous grant expired or ran out.** To retain
 limits, add [`--require-authorization`](#optional-signing-limits) to the service
