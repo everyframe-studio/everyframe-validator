@@ -38,11 +38,12 @@ def test_full_dry_run_does_not_sign(profile,payload,signing,chain,monkeypatch):
 
 def test_explicit_submit_uses_external_hotkey_and_journals(profile,payload,signing,chain,monkeypatch):
     root,c=profile
-    authorize(root,c)
+    assert not (root/"authorization.json").exists()
     wire(monkeypatch,payload,signing)
     result=asyncio.run(runner.tick(root,submit=True))
     assert result["state"]=="pending_reveal"
     assert result["submittedTransaction"]
+    assert not (root/"authorization.json").exists()
     assert chain.execute.await_count==1
     assert chain.execute.call_args.kwargs == {"wait_for_inclusion": True, "wait_for_finalization": True}
     assert journal_rows(root)[0]["record"]["validatorHotkey"]==hot(1)
@@ -51,10 +52,10 @@ def test_explicit_submit_uses_external_hotkey_and_journals(profile,payload,signi
     assert chain.execute.await_count==1
 
 
-def test_missing_consent_never_signs(profile,payload,signing,chain,monkeypatch):
+def test_bounded_missing_consent_never_signs(profile,payload,signing,chain,monkeypatch):
     root,c=profile
     wire(monkeypatch,payload,signing)
-    with pytest.raises(FileNotFoundError): asyncio.run(runner.tick(root,submit=True))
+    with pytest.raises(FileNotFoundError): asyncio.run(runner.tick(root,submit=True,require_authorization=True))
     chain.execute.assert_not_called()
 
 
@@ -117,7 +118,8 @@ def test_exclusive_process_lock(profile):
             with locked(profile[0]):pass
 
 
-def test_mainnet_nonowner_signed_flow_is_scoped(tmp_path,signing,chain,monkeypatch):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_mainnet_nonowner_signed_flow_is_scoped(tmp_path,signing,chain,monkeypatch,bounded):
     from everyframe_validator.feed import PROFILES
     from everyframe_validator.publish import project
     from everyframe_validator.state import initialize
@@ -125,19 +127,20 @@ def test_mainnet_nonowner_signed_flow_is_scoped(tmp_path,signing,chain,monkeypat
     c={**PROFILES["mainnet"],"publicKey":signing[1],"validatorHotkey":hot(1),"wallet":"fixture"}
     root=tmp_path/"mainnet"
     initialize(root,c)
-    authorize(root,c)
+    if bounded:
+        authorize(root,c)
     chain.network["name"]="finney"
     chain.params["weights_version"]=1030
     payload=project(artifact("finney"),{"a":hot(2),"b":hot(3)})
     wire(monkeypatch,payload,signing)
-    result=asyncio.run(runner.tick(root,submit=True))
+    result=asyncio.run(runner.tick(root,submit=True,require_authorization=bounded))
     assert result["state"]=="pending_reveal"
     assert result["netuid"]==117
     record=journal_rows(root)[0]["record"]
     assert record["validatorHotkey"]==hot(1)
     assert record["plan"]["burnHotkey"]==hot(0)
     assert record["network"]=="finney"
-    assert record["authorizationId"]=="fixture-consent"
+    assert record.get("authorizationId") == ("fixture-consent" if bounded else None)
 
 
 def test_expired_consent_fails_before_downloading(profile,payload,signing,chain,monkeypatch):
@@ -147,7 +150,7 @@ def test_expired_consent_fails_before_downloading(profile,payload,signing,chain,
     consent["expiresAt"]=0
     atomic_json(root/"authorization.json",consent)
     with pytest.raises(ValueError,match="expired"):
-        asyncio.run(runner.tick(root,submit=True))
+        asyncio.run(runner.tick(root,submit=True,require_authorization=True))
     chain.execute.assert_not_called()
 
 

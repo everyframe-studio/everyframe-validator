@@ -1,4 +1,4 @@
-"""Operator CLI; keys stay local, signing requires explicit bounded consent."""
+"""Operator CLI; keys stay local, only run --submit enables signing."""
 import argparse
 import asyncio
 import json
@@ -8,7 +8,7 @@ import time
 import uuid
 
 from . import __version__
-from .core.chain_scope import scope
+from .core.chain_scope import DAY_MS, MAX_AUTHORIZATION_YEARS, anniversary_ms, scope
 from .feed import PROFILES, public_key, validate_url
 from .state import initialize, locked, load_config, atomic_json, status_snapshot
 from .runner import run, tick
@@ -16,6 +16,8 @@ from .diagnostics import diagnostic
 from .doctor import doctor
 from .core.rpc import validate_endpoint
 from .wallet import checked_wallet
+
+DEFAULT_AUTHORIZATION_YEARS = 10
 
 
 def parser():
@@ -37,8 +39,8 @@ def parser():
                             ("status", "Inspect local profile and submission states"),
                             ("doctor", "Check profile, journal, wallet identity, chain and feed without signing"),
                             ("reconcile", "Read chain evidence for submitted weights; never resubmit"),
-                            ("authorize", "Grant YOUR validator local, expiring signing consent")):
-        commands[name] = sub.add_parser(name, help=help_text)
+                            ("authorize", "Set optional limits for run --submit --require-authorization")):
+        commands[name] = sub.add_parser(name, help=help_text, allow_abbrev=False)
     for item in commands.values():
         item.add_argument("--state-dir", required=True, help="Dedicated private directory for this network and hotkey")
     pool = sub.add_parser('accept-treasury-wallet', aliases=['accept-contest-pool'],
@@ -47,7 +49,11 @@ def parser():
     pool.add_argument('--hotkey', help='Legacy fixed-recipient mode; omit to rotate across the coldkey\'s registered UIDs')
     pool.add_argument('--coldkey', required=True)
     pool.add_argument('--yes', action='store_true', help='Accept that unused miner allocation funds the treasury wallet')
-    commands["run"].add_argument("--submit", action="store_true", help="Sign using your local wallet; also requires authorize")
+    commands["run"].add_argument("--submit", action="store_true",
+                                 help="Sign and send weights with the configured hotkey. No time or count limit by default.")
+    for name in ("run", "doctor"):
+        commands[name].add_argument("--require-authorization", action="store_true",
+                                    help="Enforce the optional local grant and its expiry and submission limits")
     commands["run"].add_argument("--once", action="store_true")
     for name in ('run', 'doctor', 'reconcile'):
         commands[name].add_argument('--rpc-url', help='Override Finney/test RPC with wss:// URL; or set EVERYFRAME_RPC_URL. No credentials in URLs.')
@@ -63,8 +69,12 @@ def parser():
     commands["doctor"].add_argument("--offline", action="store_true", help="Skip RPC and feed checks")
     commands['doctor'].add_argument('--check-emissions', action='store_true',
                                    help='Read-only archive/RPC readiness probe for chain-miner-emission-v1 before coordinated activation')
-    commands["authorize"].add_argument("--days", type=int, default=30)
-    commands["authorize"].add_argument("--max-submissions", type=int, default=1000)
+    term = commands["authorize"].add_mutually_exclusive_group()
+    term.add_argument("--days", type=int, help="Choose a short term of 1 to 365 days")
+    term.add_argument("--years", type=int, choices=range(1, MAX_AUTHORIZATION_YEARS + 1),
+                      help=f"UTC calendar years (default {DEFAULT_AUTHORIZATION_YEARS})")
+    commands["authorize"].add_argument("--max-submissions", type=int,
+                                       help="Total cap (default 100,000, or 10,000 per year with --years, or 1,000 with --days)")
     commands["authorize"].add_argument("--yes", action="store_true", help="Acknowledge future run --submit can sign transactions and incur fees")
     return p
 
@@ -112,28 +122,39 @@ def main():
                           else prize_pool.accept(directory, {'coldkey':args.coldkey}))
                 result['message'] = 'Treasury wallet accepted. Signing authorization is unchanged.'
         elif args.command == "authorize":
-            if not args.yes or not 1 <= args.days <= 365 or not 1 <= args.max_submissions <= 1000000:
-                p.error("authorize requires --yes, --days 1..365 and --max-submissions 1..1000000")
+            years = DEFAULT_AUTHORIZATION_YEARS if args.years is None else args.years
+            limit = args.max_submissions
+            if limit is None:
+                limit = years * 10_000 if args.days is None else 1000
+            if not args.yes or (args.days is not None and not 1 <= args.days <= 365) or not 1 <= limit <= 1000000:
+                p.error("authorize requires --yes, a valid term and --max-submissions 1..1000000")
             with locked(root) as directory:
                 c = load_config(directory)
                 checked_wallet(c)
+                now = int(time.time() * 1000)
+                expires = (anniversary_ms(now, years) if args.days is None
+                           else now + args.days * DAY_MS)
                 consent = {**scope(c["network"], c["netuid"]), "action": "submit-reward-weights",
                            "validatorHotkey": c["validatorHotkey"], "versionKey": c["versionKey"],
-                           "expiresAt": int(time.time()*1000) + args.days * 86400000,
-                           "maxSubmissions": args.max_submissions, "id": str(uuid.uuid4())}
+                           "issuedAt": now, "expiresAt": expires,
+                           "maxSubmissions": limit, "id": str(uuid.uuid4())}
                 atomic_json(directory / "authorization.json", consent)
             result = {"state": "authorized_locally", "expiresAt": consent["expiresAt"],
-                      "maxSubmissions": args.max_submissions, "submittedTransaction": False,
-                      "message": "Only run --submit can sign. This is your authorization, not approval from the subnet owner."}
+                      "maxSubmissions": limit, "submittedTransaction": False,
+                      "message": "This grant limits signing only with run --submit --require-authorization."}
         elif args.command == "status":
             result = status_snapshot(root)
         elif args.command == "doctor":
             if args.offline and args.check_emissions:
                 p.error('--check-emissions requires network access; do not combine it with --offline')
-            result = asyncio.run(asyncio.wait_for(doctor(root, offline=args.offline, check_emissions=args.check_emissions), timeout=180))
+            result = asyncio.run(asyncio.wait_for(doctor(
+                root, offline=args.offline, check_emissions=args.check_emissions,
+                require_authorization=args.require_authorization), timeout=180))
         elif args.command == "reconcile":
             result = asyncio.run(asyncio.wait_for(tick(root, only_reconcile=True), timeout=300))
         else:
+            if args.require_authorization and not args.submit:
+                p.error("--require-authorization needs --submit when running the validator")
             if not 15 <= args.interval <= 3600:
                 p.error("interval must be 15..3600 seconds")
             if args.weight_interval_blocks != 0 and not 100 <= args.weight_interval_blocks <= 10000:
@@ -143,6 +164,7 @@ def main():
             if args.missing_accounting == 'burn' and not args.weight_interval_blocks:
                 p.error("legacy cadence requires --missing-accounting wait")
             raise SystemExit(asyncio.run(run(root, submit=args.submit, once=args.once, interval=args.interval,
+                                            require_authorization=args.require_authorization,
                                             weight_interval_blocks=args.weight_interval_blocks,
                                             missing_accounting=args.missing_accounting, weight_cadence='chain',
                                             accounting_grace_blocks=args.accounting_grace_blocks)))

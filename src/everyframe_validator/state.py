@@ -7,8 +7,9 @@ from pathlib import Path
 import sqlite3
 import stat
 import tempfile
+import time
 
-from .core.chain_scope import bind_database, check_database, scope
+from .core.chain_scope import DAY_MS, bind_database, check_authorization, check_database, scope
 from .feed import strict_json
 
 
@@ -117,12 +118,43 @@ def journal_rows(root):
                 for row in db.execute("SELECT id,state,record,result FROM weight_runs")]
 
 
+def signing_grant(root, config, required):
+    """Only operators who select the bounded mode use a local grant."""
+    if not required:
+        return None
+    path = root / "authorization.json"
+    read_private(path)
+    return check_authorization(path, scope(config["network"], config["netuid"]),
+                               config["validatorHotkey"], config["versionKey"])
+
+
+def recheck_signing(root, config, grant):
+    """Do not sign or broadcast across a profile or bounded grant change."""
+    if load_config(root) != config:
+        raise ValueError("profile_identity_changed")
+    if grant is not None and signing_grant(root, config, True) != grant:
+        raise ValueError("invalid mainnet authorization")
+
+
+def authorization_summary(consent, rows):
+    """Report the current grant's budget. The atomic signing reservation rechecks it."""
+    used = sum(row["state"] != "not_submitted" and
+               row["record"].get("authorizationId") == consent["id"] for row in rows)
+    remaining = consent["maxSubmissions"] - used
+    if remaining <= 0:
+        raise ValueError("mainnet authorization submission budget exhausted")
+    expires = consent["expiresAt"]
+    info = {"expiresAt": expires, "remainingSubmissions": remaining}
+    if expires - int(time.time() * 1000) <= 7 * DAY_MS or remaining <= 100:
+        info["warning"] = "authorization_renewal_due"
+    return info
+
+
 def status_snapshot(path):
     """Read committed SQLite state without taking the signing-operation lock.
 
     This is diagnostic only. Signing always revalidates under the exclusive lock.
     """
-    import time
     root = private_directory(path)
     c = load_config(root)
     rows = journal_rows(root)

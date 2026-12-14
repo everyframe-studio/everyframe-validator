@@ -32,9 +32,9 @@ def paced(profile, chain, monkeypatch):
     return root, config, view
 
 
-def run(paced, submit=True, missing='burn'):
+def run(paced, submit=True, missing='burn', bounded=False):
     root, _, _ = paced
-    return asyncio.run(runner.tick(root, submit=submit, weight_interval_blocks=100, missing_accounting=missing))
+    return asyncio.run(runner.tick(root, submit=submit, weight_interval_blocks=100, missing_accounting=missing, require_authorization=bounded))
 
 
 def test_missing_epoch_burn_is_explicit_and_journalled(paced, chain):
@@ -117,9 +117,9 @@ def test_failed_preparation_is_not_broadcast(paced, chain):
 def test_authorization_limit_is_not_renewed(paced, chain):
     root, config, view = paced
     authorize(root, config, maximum=1)
-    run(paced)
+    run(paced, bounded=True)
     view['block'] += 100
-    with pytest.raises(ValueError, match='budget exhausted'): run(paced)
+    with pytest.raises(ValueError, match='budget exhausted'): run(paced, bounded=True)
     assert chain.execute.await_count == 1
 
 
@@ -204,7 +204,7 @@ def test_atomic_reservation_blocks_duplicate_epoch_even_after_cooldown(paced, ch
     record = {**prior, 'block': prior['block'] + 100}
     with sqlite3.connect(paced[0]/'journal.db') as db:
         with pytest.raises(ValueError, match='epoch already submitted'):
-            cadence.reserve(db, 'duplicate', record, {'id': prior['authorizationId'], 'maxSubmissions': 20})
+            cadence.reserve(db, 'duplicate', record, None)
 
 
 def test_cli_defaults_epoch_and_one_minute():

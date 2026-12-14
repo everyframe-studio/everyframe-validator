@@ -99,8 +99,12 @@ def test_doctor_is_readonly_and_works_under_lock(
     with locked(root):
         report = asyncio.run(doctor(root))
     assert report["ok"] is True
-    assert report["signingPrerequisitesOk"] is False  # No authorization.
-    assert any(c.get("code") == "authorization_missing" for c in report["checks"])
+    assert report["signingPrerequisitesOk"] is True
+    assert report["signingMode"] == "submit_flag"
+    assert all(c["name"] != "authorization" for c in report["checks"])
+    bounded = asyncio.run(doctor(root, offline=True, require_authorization=True))
+    assert bounded["ok"] is False and bounded["signingMode"] == "bounded"
+    assert any(c.get("code") == "authorization_missing" for c in bounded["checks"])
     assert sorted(p.name for p in root.iterdir()) == before
     chain.execute.assert_not_called()
     chain.preview.assert_not_called()

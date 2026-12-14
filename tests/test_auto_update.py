@@ -74,6 +74,8 @@ def deployment(tmp_path, monkeypatch):
         if args[:2] == ['docker','compose']:
             op = args[6]
             if op == 'ps': return 'container'
+            if op == 'run' and 'doctor' in runtime:
+                return json.dumps(runtime['doctor'])
             if op == 'run': return json.dumps({'ok': runtime['fail'] != 'preflight', 'signingPrerequisitesOk':None,
                     'checks':[{'name':'wallet','ok':True},{'name':'authorization','ok':True,'remainingSubmissions':10}]})
             if op == 'up':
@@ -173,3 +175,48 @@ def test_setup_binds_existing_running_configuration(tmp_path,monkeypatch,mismatc
         assert result['signing'] is True and result['timerInstalled'] is False
         assert update.read(root/'snapshot.json')['services']['validator']['command']==cmd
         assert (root/'auto-update.py').exists()
+
+
+@pytest.mark.parametrize('bounded,mode,grant,wallet,allowed', [
+    (False, 'submit_flag', None, True, True),
+    (False, 'submit_flag', None, False, False),
+    (False, 'unexpected', 1, True, False),
+    (True, 'submit_flag', None, True, False),
+    (True, 'bounded', 0, True, False),
+    (True, 'bounded', 5, True, True),
+    (False, 'bounded', 5, True, False),
+    (True, 'legacy', 5, True, False),
+])
+def test_preflight_honors_selected_signing_mode(deployment, bounded, mode, grant, wallet, allowed):
+    root, snapshot, calls, runtime, _ = deployment
+    if bounded:
+        snapshot['services']['validator']['command'].append('--require-authorization')
+        update.write(root/'snapshot.json', snapshot)
+    checks = [{'name':'wallet','ok':wallet}]
+    if grant is not None:
+        checks.append({'name':'authorization','ok':True,'remainingSubmissions':grant})
+    runtime['doctor'] = {'ok':True,'signingMode':mode,'checks':checks}
+    if allowed:
+        assert update.tick(root,get_latest=release)['state']=='updated'
+    else:
+        with pytest.raises(ValueError,match='update_failed_stopped_state_preserved') as error:
+            update.tick(root,get_latest=release)
+        assert str(error.value.__context__) == 'candidate_offline_preflight_failed'
+        assert not runtime['started']
+    doctor = next(c for c in calls if 'doctor' in c)
+    assert ('--require-authorization' in doctor) == bounded
+    assert not any('authorize' in c for c in calls)
+
+
+def test_release_manifest_defers_pre_migration_hosts_before_stop(deployment):
+    from everyframe_validator import __version__
+
+    manifest = json.loads(Path(update.__file__).with_name('auto-update.json').read_text())
+    assert manifest['version'] == __version__
+    assert update.version('0.8.5') < update.version(manifest['minimumVersion']) <= update.version(__version__)
+    root, _, calls, _, _ = deployment
+    update.write(root/'current.json', {'version': '0.8.5', 'image': OLD})
+    candidate = {**manifest, 'image': NEW}
+    assert update.tick(root, get_latest=lambda: candidate)['state'] == 'manual_upgrade_required'
+    assert not calls
+    assert not (root/'pending.json').exists()

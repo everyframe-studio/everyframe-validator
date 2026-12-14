@@ -35,9 +35,9 @@ Packaging changes:
   into the subnet verifier. It reads the chain's vector and rates, not a copied
   SayGM implementation or a fixed replacement percentage. Signed historical
   policies retain their original interpretation. The writer gate remains opt-in.
-- Local operator consent allows up to 365 days/1,000,000 submissions rather than
-  the owner's 24-hour/3-submission pilot restriction. It applies on both networks.
-  Consent is not issued or approved by the subnet owner.
+- The operator enables signing with `run --submit` on either network.
+  Adding `--require-authorization` enforces a local grant bound to the profile,
+  with a maximum term of ten years and at most 1,000,000 submissions.
 - Cancelled submissions are journaled as uncertain (`BaseException` handling).
 - Confirmed but not yet read-back non-timelock submissions also block new signing.
 - Reject accounting that claims finalization beyond the current finalized chain head.

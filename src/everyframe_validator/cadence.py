@@ -10,14 +10,14 @@ import json
 import re
 import sqlite3
 
-from .core.chain_scope import scope, read_network, check_authorization, rpc_options
+from .core.chain_scope import scope, read_network, rpc_options
 from .core.reward_policy import digest, seal_epoch
 from .core.validator import epoch_weight_plan
 from .core.burn_selection import resolve as resolve_burn
 from .core import contest_pool as contest
 from .core.submission import prepare, recover, definitely_not_included
 from .feed import fetch, verify, FeedUnavailable
-from .state import read_private, atomic_json, journal_rows
+from .state import read_private, atomic_json, journal_rows, signing_grant, recheck_signing
 
 
 def burn_plan(neurons, hotkey, params, owner, owner_hotkey, *, burn_selection=None, contest_pool=None):
@@ -110,10 +110,11 @@ def reserve(db, run_id, record, consent):
                 for state, raw, result in db.execute('SELECT state,record,result FROM weight_runs')]
         if any(state in ('submitting', 'unknown') for state, _, _ in rows):
             raise ValueError('unresolved prior weight submission; reconcile before proceeding')
-        used = sum(state != 'not_submitted' and r.get('authorizationId') == consent['id']
-                   for state, r, _ in rows)
-        if used >= consent['maxSubmissions']:
-            raise ValueError('mainnet authorization submission budget exhausted')
+        if consent is not None:
+            used = sum(state != 'not_submitted' and r.get('authorizationId') == consent['id']
+                       for state, r, _ in rows)
+            if used >= consent['maxSubmissions']:
+                raise ValueError('mainnet authorization submission budget exhausted')
         for state, prior, result in rows:
             if state == 'not_submitted':
                 continue
@@ -134,7 +135,7 @@ def reserve(db, run_id, record, consent):
         raise
 
 
-async def tick(root, config, submit, interval, missing, weight_cadence='block', accounting_grace_blocks=25):
+async def tick(root, config, submit, interval, missing, weight_cadence='block', accounting_grace_blocks=25, *, require_authorization=False):
     import bittensor as bt
     if type(interval) is not int or not 100 <= interval <= 10000 or missing not in ('wait', 'burn'):
         raise ValueError('invalid block cadence configuration')
@@ -142,11 +143,7 @@ async def tick(root, config, submit, interval, missing, weight_cadence='block', 
             or not 0 <= accounting_grace_blocks <= 1000):
         raise ValueError('invalid epoch cadence configuration')
     domain = scope(config['network'], config['netuid'])
-    consent = None
-    if submit:
-        read_private(root / 'authorization.json')
-        consent = check_authorization(root / 'authorization.json', domain,
-                                      config['validatorHotkey'], config['versionKey'])
+    consent = signing_grant(root, config, require_authorization) if submit else None
     async with bt.Client(network=read_network(domain), **rpc_options(domain),
                          fallback_endpoints=[], archive_endpoints=[], retry_forever=False,
                          policy=bt.Policy(max_fee_tao='0', allowed_netuids=[domain['netuid']])) as client:
@@ -239,17 +236,18 @@ async def tick(root, config, submit, interval, missing, weight_cadence='block', 
         password = read_private(config['walletPasswordFile'])['hotkey'] if config.get('walletPasswordFile') else None
         signer = check_signer(wallet.get_hotkey(password), config['validatorHotkey'])
         del password
-        record['authorizationId'] = consent['id']
+        if consent is not None:
+            record['authorizationId'] = consent['id']
         run_id = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
         with sqlite3.connect(root / 'journal.db') as db:
             db.execute('PRAGMA synchronous=FULL')
             reserve(db, run_id, record, consent)
             broadcast_started = False
             try:
-                check_authorization(root / 'authorization.json', domain, config['validatorHotkey'], config['versionKey'])
+                recheck_signing(root, config, consent)
                 intent = bt.SetWeights(netuid=domain['netuid'], weights=plan['weights'], version_key=config['versionKey'])
                 signed, broadcast = await prepare(client, intent, signer, db, run_id, record['block'])
-                check_authorization(root / 'authorization.json', domain, config['validatorHotkey'], config['versionKey'])
+                recheck_signing(root, config, consent)
                 broadcast_started = True
                 outcome = await client._substrate.submit_signed(signed, signer, wait_for_inclusion=True, wait_for_finalization=True)
                 if not outcome.success or not outcome.block_hash or not re.fullmatch(r'\d+-\d+', outcome.extrinsic_id or ''):

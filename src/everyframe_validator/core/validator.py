@@ -1,4 +1,4 @@
-"""Network-scoped reward weights; mainnet requires bounded signing authorization."""
+"""Network-scoped reward weights; signing requires explicit submission mode."""
 import argparse
 import asyncio
 import hashlib
@@ -12,7 +12,7 @@ import sys
 from .reward_policy import POLICY, cap_burn, digest, load_epoch, pool_microusd
 from .burn_selection import resolve as resolve_burn
 from . import contest_pool as contest
-from .chain_scope import scope, add_network, bind_database, check_database, check_record, check_authorization, read_network, rpc_options
+from .chain_scope import scope, add_network, bind_database, check_database, check_record, read_network, rpc_options
 from .submission import prepare
 
 def snapshot(database, end):
@@ -193,8 +193,7 @@ async def main(args):
     import bittensor as bt
     from ..wallet import checked_wallet, check_signer
     domain = scope(getattr(args, 'network', 'test'), args.netuid)
-    authorization = check_authorization(getattr(args, 'mainnet_authorization', None), domain,
-        args.validator_hotkey, args.version_key) if args.submit else None
+    authorization = args.signing_grant if args.submit else None
     wallet_config = {'wallet': args.wallet, 'walletHotkey': args.wallet_hotkey,
                      'walletPath': args.wallet_path, 'validatorHotkey': args.validator_hotkey}
     if args.submit:
@@ -315,13 +314,11 @@ async def main(args):
             live = {n.uid: n.hotkey for n in latest.neurons}
             if any(live.get(uid) != hotkey for uid, hotkey in plan['identities'].items()):
                 raise ValueError('UID ownership changed')
-            if authorization:
-                check_authorization(args.mainnet_authorization, domain, args.validator_hotkey, args.version_key)
+            args.recheck_signing()
             intent = bt.SetWeights(netuid=args.netuid, weights=plan['weights'], version_key=args.version_key)
             # Start recovery at the finalized snapshot, not a reorg-prone head.
             signed, broadcast = await prepare(client, intent, signer, journal, run_id, record['block'])
-            if authorization:
-                check_authorization(args.mainnet_authorization, domain, args.validator_hotkey, args.version_key)
+            args.recheck_signing()
             broadcast_started = True
             # Exactly the policy-checked bytes whose hash is durable above.
             # This pinned SDK transport does not re-sign or retry the broadcast.

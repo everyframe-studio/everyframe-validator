@@ -9,10 +9,10 @@ import time
 from types import SimpleNamespace
 
 from .core import validator, reconcile_weights
-from .core.chain_scope import scope, read_network, check_authorization, rpc_options
+from .core.chain_scope import scope, read_network, rpc_options
 from .core.reward_policy import seal_epoch, digest
 from .feed import fetch, verify, FeedUnavailable
-from .state import locked, load_config, journal_rows, atomic_json, read_private
+from .state import locked, load_config, journal_rows, atomic_json, signing_grant, recheck_signing
 from .diagnostics import diagnostic
 from .wallet import checked_wallet
 
@@ -63,7 +63,7 @@ async def reconcile(root, config):
 
 
 async def tick(root, submit=False, only_reconcile=False, weight_interval_blocks=0, missing_accounting='wait',
-               weight_cadence='block', accounting_grace_blocks=25):
+               weight_cadence='block', accounting_grace_blocks=25, require_authorization=False):
     with locked(root) as root:
         try:
             if only_reconcile and any(r['record'].get('cadence') in ('chain-epoch-v2', 'chain-epoch-v3') for r in journal_rows(root)):
@@ -73,13 +73,14 @@ async def tick(root, submit=False, only_reconcile=False, weight_interval_blocks=
                 from .scheduled import tick as scheduled_tick
                 result = await scheduled_tick(root, load_config(root), submit,
                                               weight_interval_blocks or 100, missing_accounting,
-                                              accounting_grace_blocks)
+                                              accounting_grace_blocks, require_authorization=require_authorization)
             elif weight_interval_blocks and not only_reconcile:
                 from .cadence import tick as cadence_tick
                 result = await cadence_tick(root, load_config(root), submit, weight_interval_blocks, missing_accounting,
-                                            weight_cadence, accounting_grace_blocks)
+                                            weight_cadence, accounting_grace_blocks,
+                                            require_authorization=require_authorization)
             else:
-                result = await _tick(root, submit, only_reconcile)
+                result = await _tick(root, submit, only_reconcile, require_authorization)
         except asyncio.CancelledError:
             atomic_json(
                 root / "status.json",
@@ -96,7 +97,7 @@ async def tick(root, submit=False, only_reconcile=False, weight_interval_blocks=
         return result
 
 
-async def _tick(root, submit=False, only_reconcile=False):
+async def _tick(root, submit=False, only_reconcile=False, require_authorization=False):
     c = load_config(root)
     domain = scope(c["network"], c["netuid"])
     rows = journal_rows(root)
@@ -145,11 +146,7 @@ async def _tick(root, submit=False, only_reconcile=False):
         for r in rows
     ):
         return {"state": "already_submitted", "epoch": epoch}
-    if submit:
-        read_private(root / "authorization.json")
-        check_authorization(
-            root / "authorization.json", domain, c["validatorHotkey"], c["versionKey"]
-        )
+    grant = signing_grant(root, c, require_authorization) if submit else None
     try:
         raw = await asyncio.to_thread(fetch, c["feed"], epoch)
     except FeedUnavailable:
@@ -172,7 +169,8 @@ async def _tick(root, submit=False, only_reconcile=False):
         network=c["network"],
         netuid=c["netuid"],
         submit=submit,
-        mainnet_authorization=str(root / "authorization.json"),
+        signing_grant=grant,
+        recheck_signing=lambda: recheck_signing(root, c, grant),
         epochs=str(root / "epochs.db"),
         bindings=str(root / "bindings.json"),
         validator_hotkey=c["validatorHotkey"],
@@ -210,7 +208,7 @@ async def _tick(root, submit=False, only_reconcile=False):
 
 
 async def run(root, submit=False, once=False, interval=60, weight_interval_blocks=0, missing_accounting='wait',
-              weight_cadence='block', accounting_grace_blocks=25):
+              weight_cadence='block', accounting_grace_blocks=25, require_authorization=False):
     # Docker sends SIGTERM to PID 1. Finish the current bounded accounting /
     # submission iteration, then exit without starting another or sleeping.
     # Cancelling a broadcast mid-flight would instead require reconciliation.
@@ -218,6 +216,8 @@ async def run(root, submit=False, once=False, interval=60, weight_interval_block
     loop = asyncio.get_running_loop()
     previous = signal.getsignal(signal.SIGTERM)
     installed = False
+    last_consent_error = None
+    remind_at = 0
     try:
         try:
             loop.add_signal_handler(signal.SIGTERM, stop.set)
@@ -228,12 +228,24 @@ async def run(root, submit=False, once=False, interval=60, weight_interval_block
             try:
                 result = await asyncio.wait_for(tick(root, submit=submit, weight_interval_blocks=weight_interval_blocks,
                                                     missing_accounting=missing_accounting, weight_cadence=weight_cadence,
-                                                    accounting_grace_blocks=accounting_grace_blocks), timeout=300)
+                                                    accounting_grace_blocks=accounting_grace_blocks,
+                                                    require_authorization=require_authorization), timeout=300)
                 failed = result["state"] == "blocked"
             except Exception as exc:
                 failed = True
                 result = diagnostic(exc)
-            print(json.dumps(result), flush=True)
+            # Keep checking for an operator renewal and writing status.json on
+            # every tick. Limit only identical, persistent consent log entries.
+            code = result.get("code")
+            if code in {"authorization_expired", "authorization_exhausted", "authorization_invalid",
+                        "authorization_missing"}:
+                if code != last_consent_error or loop.time() >= remind_at:
+                    print(json.dumps(result), flush=True)
+                    last_consent_error = code
+                    remind_at = loop.time() + 3600
+            else:
+                last_consent_error = None
+                print(json.dumps(result), flush=True)
             if once:
                 return 2 if failed else 0
             try:
