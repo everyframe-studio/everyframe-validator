@@ -17,7 +17,7 @@ the new offline checks omit the optional authorization grant.
 2. Review the saved command. Services with `--submit` will sign without local
    limits. To keep the existing grant limits, add `--require-authorization`
    alongside `--submit` before restarting.
-3. Upgrade the Compose service once with the official 0.8.6 image using the
+3. Upgrade the Compose service once with the official 0.8.7 image using the
    same project, state volume and wallet. Stop the old instance first.
 4. Use the matching verified updater below to set up a new private updater
    directory against the running service. Keep the prior updater disabled.

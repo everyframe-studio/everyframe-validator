@@ -195,7 +195,11 @@ def test_legacy_finalizer_mode_is_explicitly_available_for_staged_rollout():
 def history_client(monkeypatch):
     from bittensor._transport import storage
     class Codec:
-        def storage_entry(self,module,name):return name
+        def storage_entry(self,module,name):
+            from bittensor._transport.errors import StorageFunctionNotFound
+            if name == 'SubnetGammaEmission':
+                raise StorageFunctionNotFound(name)
+            return name
         def storage_key(self,entry,args):return b'r' if entry=='SubnetAlphaOutEmission' else b'w'
     codec=Codec()
     encode=lambda value:'0x'+json.dumps(value).encode().hex()
@@ -342,3 +346,79 @@ def test_doctor_can_probe_new_policy_before_activation(profile,chain,payload,sig
     assert before=={p.name:p.read_bytes() for p in root.iterdir() if p.is_file()}
     assert not (root/'verified-emissions').exists()
     chain.execute.assert_not_called()
+
+
+def gamma_case():
+    parts = (emission.WEIGHT_ONE + 10) // 20
+    weights = vector()
+    weights[3] -= parts
+    return weights, [(51, parts)]
+
+
+def test_gamma_transition_uses_parent_state_without_renormalizing_miner_credit(signing):
+    weights, gamma = gamma_case()
+    history = {19: {'rate': 10**9, 'weights': vector(), 'gamma': []},
+               20: {'weights': weights, 'gamma': gamma},
+               21: {'weights': vector(), 'gamma': []}}
+    evidence = emission.expand_history(20, 23, history)
+    assert evidence['schema'] == emission.GAMMA_SCHEMA
+    assert evidence['samples'][0] == evidence['samples'][2] == [10**9, list(map(str, vector()))]
+    assert evidence['samples'][1] == [10**9, list(map(str, weights)), [[51, str(gamma[0][1])]]]
+    assert emission.summarize(evidence, 3) == (3*10**9, 3*329_999_999)
+    a = new_artifact(3)
+    a['emissionEvidence'] = evidence
+    payload = project(a, {'a': hot(2), 'b': hot(3)})
+    checked = verify(json.dumps(sign(payload, signing[0])).encode(), signing[1], scope('finney'), 10)
+    assert reader.pool_microusd(checked['artifact']) == writer.pool_microusd(a)
+    assert checked['artifact']['emissionEvidence'] == evidence
+
+
+@pytest.mark.parametrize('bad', [
+    None, [], [[51, '0']], [[51, '922337203685477580']], [[51, '922337203685477582']],
+    [[51, '01']], [[True, '922337203685477581']], [[65536, '922337203685477581']],
+    [[51, 922337203685477581]], [[51, '1'], [51, '922337203685477580']],
+    [[52, '1'], [51, '922337203685477580']],
+])
+def test_unexplained_or_malformed_gamma_share_fails_closed(bad):
+    weights, _ = gamma_case()
+    sample = [10**9, list(map(str, weights)), bad]
+    with pytest.raises(ValueError):
+        emission.summarize({'schema': emission.GAMMA_SCHEMA, 'samples': [sample, sample]}, 2)
+    with pytest.raises(ValueError):
+        emission.parse_weights(sample[1])
+
+
+def test_recheck_gamma_target_even_for_identical_miner_share():
+    weights, gamma = gamma_case()
+    sample = emission.chain_sample(10**9, weights, gamma)
+    a = new_artifact()
+    a['emissionEvidence'] = emission.evidence_for([sample, sample], 2)
+    async def query(key, args, block):
+        if key[1] == 'SubnetGammaEmission':
+            assert block in (19, 20)
+            return [(52, gamma[0][1])]
+        return weights if key[1] == 'SubnetEmissionWeights' else 10**9
+    with pytest.raises(ValueError, match='chain_emission_evidence_mismatch'):
+        asyncio.run(emission.verify_chain_evidence(SimpleNamespace(query=query), a))
+    a['emissionEvidence']['schema'] = emission.EVIDENCE_SCHEMA
+    with pytest.raises(ValueError):
+        emission.validate_evidence(a)
+
+
+def test_bulk_gamma_storage_is_required_and_ordered(monkeypatch):
+    weights, gamma = gamma_case()
+    client, groups = history_client(monkeypatch)
+    codec = client._substrate.raw._runtimes.codec_at.return_value
+    codec.storage_entry = lambda module, name: name
+    codec.storage_key = lambda name, args: {'SubnetEmissionWeights': b'w', 'SubnetAlphaOutEmission': b'r',
+                                              'SubnetGammaEmission': b'g'}[name]
+    encode = lambda v: '0x'+json.dumps(v).encode().hex()
+    groups[0]['changes'].append(['0x67', None])
+    groups[1]['changes'][1][1] = encode(weights)
+    groups[1]['changes'].append(['0x67', encode(gamma)])
+    result = asyncio.run(emission.collect_evidence(client, 117, 20, 22))
+    assert result['samples'][1] == emission.chain_sample(2*10**9, weights, gamma)
+    assert len(result['samples'][0]) == 2
+    groups[0]['changes'].pop()
+    with pytest.raises(ValueError, match='missing_initial_emission_history'):
+        asyncio.run(emission.collect_evidence(client, 117, 20, 22))
