@@ -6,6 +6,23 @@ upgrades; the updater does not rewrite those services. Auto-update is off until 
 operator installs it and opts in. It never grants or renews signing authorization. The official mainnet treasury
 address is bundled with the validator; no separate acceptance command is needed.
 
+### Upgrading from 0.8.5 or earlier
+
+Docker hosts on earlier versions receive `manual_upgrade_required` before any
+container is stopped. This prevents old updaters from stopping a signer when
+the new offline checks omit the optional authorization grant.
+
+1. Disable the update timer and wait for any active update to finish. Reconcile
+   uncertain transactions and keep the original journal and wallet.
+2. Review the saved command. Services with `--submit` will sign without local
+   limits. To keep the existing grant limits, add `--require-authorization`
+   alongside `--submit` before restarting.
+3. Upgrade the Compose service once with the official 0.8.6 image using the
+   same project, state volume and wallet. Stop the old instance first.
+4. Use the matching verified updater below to set up a new private updater
+   directory against the running service. Keep the prior updater disabled.
+   This changes the updater directory only. Never reset validator state.
+
 Use the `auto-update.py` asset from the official GitHub Release. Download its
 `SHA256SUMS`, verify the checksum, and place the reviewed script on the host.
 Do not run this tool inside the validator container or mount a Docker socket there.

@@ -115,9 +115,13 @@ ERRORS = {
         "validator_permit_missing",
         "Check hotkey registration and validator permit on the configured subnet.",
     ),
-    "invalid or expired mainnet authorization": (
-        "authorization_invalid_or_expired",
-        "Review and renew local signing consent with authorize. Do not delete the journal.",
+    "expired mainnet authorization": (
+        "authorization_expired",
+        "Local signing consent expired. Review the profile and run authorize in the same state directory. Keep the journal.",
+    ),
+    "invalid mainnet authorization": (
+        "authorization_invalid",
+        "Check the profile, hotkey, version key, consent limits and clock before authorizing. Keep the journal.",
     ),
     "mainnet authorization submission budget exhausted": (
         "authorization_exhausted",

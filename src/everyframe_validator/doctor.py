@@ -1,20 +1,21 @@
 """Read-only readiness checks, also usable while the signing loop owns its lock."""
 
-from .core.chain_scope import scope, check_authorization, read_network, rpc_options
+from .core.chain_scope import scope, read_network, rpc_options
 from .diagnostics import diagnostic
 from .wallet import checked_wallet, wallet_paths
 from .feed import fetch, FeedUnavailable
 from .state import (
+    authorization_summary,
     private_directory,
     load_config,
-    read_private,
+    signing_grant,
     status_snapshot,
     journal_rows,
 )
 import asyncio
 
 
-async def doctor(path, offline=False, check_emissions=False):
+async def doctor(path, offline=False, check_emissions=False, require_authorization=False):
     checks = []
 
     def failure(name, exc, required=True):
@@ -42,29 +43,13 @@ async def doctor(path, offline=False, check_emissions=False):
             else "No uncertain submission. Normal reveal waiting does not require a retry.",
         }
     )
-    try:
-        read_private(root / "authorization.json")
-        consent = check_authorization(
-            root / "authorization.json", domain, c["validatorHotkey"], c["versionKey"]
-        )
-        used = sum(
-            r["state"] != "not_submitted"
-            and r["record"].get("authorizationId") == consent["id"]
-            for r in journal_rows(root)
-        )
-        if used >= consent["maxSubmissions"]:
-            raise ValueError("mainnet authorization submission budget exhausted")
-        checks.append(
-            {
-                "name": "authorization",
-                "ok": True,
-                "expiresAt": consent["expiresAt"],
-                "remainingSubmissions": consent["maxSubmissions"] - used,
-                "required": False,
-            }
-        )
-    except Exception as exc:
-        failure("authorization", exc, required=False)
+    if require_authorization:
+        try:
+            grant = signing_grant(root, c, True)
+            checks.append({"name": "authorization", "ok": True, "required": True,
+                           **authorization_summary(grant, journal_rows(root))})
+        except Exception as exc:
+            failure("authorization", exc)
     # Reading a public wallet address never unlocks or signs with the private key.
     try:
         wallet, identity = checked_wallet(c, with_identity=True)
@@ -186,9 +171,10 @@ async def doctor(path, offline=False, check_emissions=False):
     return {
         "ok": all(item["ok"] for item in checks if item.get("required", True)),
         "readOnlyOk": all(item["ok"] for item in checks
-                          if item.get("required", True) and item["name"] != "wallet"),
+                          if item.get("required", True) and item["name"] not in ("wallet", "authorization")),
         "signingPrerequisitesOk": (False if not all_checks_ok else None if identity_deferred else True)
         if not offline else None,
+        "signingMode": "bounded" if require_authorization else "submit_flag",
         "networkChecksPerformed": not offline,
         "checks": checks,
         "submittedTransaction": False,

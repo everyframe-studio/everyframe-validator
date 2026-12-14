@@ -1,7 +1,7 @@
 {
   "schema": 1,
-  "version": "0.8.5",
-  "minimumVersion": "0.6.0",
+  "version": "0.8.6",
+  "minimumVersion": "0.8.6",
   "stateFormat": 1,
   "assignmentPolicies": ["epoch-start-accounting-v1", "epoch-start-accounting-burn-v2", "epoch-start-contest-pool-v3", "epoch-start-prize-pool-v4"]
 }

@@ -7,6 +7,13 @@ provider API keys, GPU, Phala account, or miner TEE is required.
 
 ## Release status
 
+In **0.8.6**, [`run --submit`](#explicit-signing) enables weight submissions
+without a separate `authorize` command. **Existing services with `--submit` resume
+signing on restart even if their previous grant expired or ran out.** To retain
+limits, add [`--require-authorization`](#optional-signing-limits) to the service
+command before restarting. To disable signing, stop the service or remove
+`--submit` and restart it.
+
 Version **0.8.5** improves RPC reliability and recovery from unconfirmed weight
 submissions. It confirms each broadcast by its exact finalized transaction hash,
 and permits a new attempt only after proven expiry and the usual epoch checks.
@@ -131,9 +138,8 @@ docker compose logs -f validator
 
 The named volume is initialized for UID/GID 10001. The default compose service is
 **dry-run**, non-root, read-only except its private state, and survives restarts.
-For signing, initialize with wallet flags, add a read-only wallet mount, run the
-authorization command inside the container, and explicitly add `--submit` to its
-command. Give UID 10001 access to the selected hotkey without making it public.
+For signing, initialize with wallet flags, add a read-only wallet mount and
+explicitly add `--submit` to the service command. Give UID 10001 access to the selected hotkey without making it public.
 For encrypted keys, mount the password JSON read-only with matching ownership.
 Wallet flags are stored during init but no wallet is opened in dry-run mode. If
 you omitted them initially, stop the service and edit only the `wallet`,
@@ -221,7 +227,7 @@ until the actual signer is unlocked in an authorized signing run. Doctor reports
 path checks the unlocked signer's address before reserving or broadcasting work.
 Never generate a replacement private key or copy private bytes to a public file.
 To initialize before mounting a wallet, omit the wallet flags for read-only
-operation, then configure and check the intended wallet before authorization.
+operation, then configure and check the intended wallet before enabling `--submit`.
 
 Mainnet is the default. Add `--network testnet` **to init** and choose a separate
 state directory for SN566. Runtime reads the pinned profile; there is no runtime
@@ -234,23 +240,47 @@ absolute paths, especially when running from systemd or Docker.
 
 ### Explicit signing
 
-The following commands authorize and then enable real chain transactions. They are
-for the validator operator to run deliberately—not installation steps:
+Run the following command only when no service is already managing this profile.
 
 ```bash
-everyframe-validator authorize --state-dir ./state/mainnet117 \
-  --days 30 --max-submissions 1000 --yes
 everyframe-validator run --state-dir ./state/mainnet117 --submit
 ```
 
-This is **your local consent**, not subnet-owner approval. Consent expires and is
-bounded by submission count; renewing it does not clear pending submissions or
-allow replaying old epochs. Without `--submit`, even an authorized profile stays
-read-only with respect to the chain. The default chain-epoch scheduler has a zero-fee
-policy; a nonzero/unavailable fee estimate blocks signing. Legacy cadence flags
-also use the safe chain-epoch scheduler. This is not an income guarantee.
-Keep the process running to recover uncertain transactions. Previously adopted,
-unsubmitted signed reports remain queued; already-submitted reports are not replayed.
+With `--submit`, the validator uses the configured hotkey to sign eligible
+weights. By default it ignores `authorization.json` and has no local expiration
+or submission cap. Without `--submit`, the validator only reads the chain.
+
+**Upgrading an existing signer** — Install the new package into the service's
+Python environment and restart that same service. Keep the existing state
+directory, wallet and journal. For PM2, check that the saved command contains
+`--submit` and restart the existing process once. Do not start a second copy
+or rerun `init`. Docker auto-update users should first review the
+[host updater instructions](AUTO-UPDATE.md).
+
+The validator verifies the profile, wallet identity, validator permit and
+signed reports. A nonzero or unavailable fee estimate blocks submission. The
+journal protects against duplicate submissions. An uncertain transaction must
+be reconciled before the validator can send another one. Stopping a service
+cannot cancel an existing on-chain commitment.
+
+### Optional signing limits
+
+To enforce a local expiry and submission limit, add `--require-authorization`
+alongside `--submit`. Existing valid grants continue to work in this mode.
+Issue a grant only when creating or renewing these limits.
+
+```bash
+everyframe-validator authorize --state-dir ./state/mainnet117 --yes
+everyframe-validator doctor --state-dir ./state/mainnet117 --require-authorization
+everyframe-validator run --state-dir ./state/mainnet117 --submit --require-authorization
+```
+
+The default grant lasts ten calendar years or 100,000 submissions, whichever
+comes first. Select `--years 1` through `--years 10` for 10,000 submissions
+per year of the term, or `--days 1` through `--days 365` for 1,000 submissions
+in total. Override the total with `--max-submissions`. Renewal replaces the
+local grant and preserves the submission journal. The validator reports
+`authorization_renewal_due` when seven days or 100 submissions remain.
 
 ## Operations
 
@@ -338,8 +368,8 @@ weight application evidence, **not proof of alpha settlement**. Ambiguous,
 expired or overwritten allocations become `application_needs_review`; they are
 not automatically replayed. Chain pending-commit counts are
 checked, and uncertain broadcasts still block all further submissions until
-exact transaction recovery succeeds. The existing authorization expiry and
-submission-count cap remain in force; faster cadence consumes that cap sooner.
+exact transaction recovery succeeds. Only `--require-authorization` enforces
+the optional grant limits.
 No chain hyperparameters are changed. Old `--weight-cadence epoch` and `block`
 arguments are compatibility aliases for `chain`, not a way to restore unsafe
 refreshes. Existing commitments cannot be cancelled by stopping the process.
@@ -385,10 +415,10 @@ in [OWNER-ACCOUNTING.md](OWNER-ACCOUNTING.md); independent validators do not run
 `status` can run while the validator is busy: it reads committed journal data and
 the last completed iteration without taking the signing-operation lock. The last
 iteration's age is shown explicitly; it is not a live heartbeat or signing permission.
-`doctor` checks the profile, journal, public wallet identity, local authorization,
+`doctor` checks the profile, journal, public wallet identity,
 RPC/permit and signed feed without unlocking a private key or sending a transaction.
-Use `doctor --offline` to skip network checks. Missing authorization is a warning
-for dry-run operation. A configured broken wallet makes `ok` false and exits 2;
+Use `doctor --offline` to skip network checks. Add `--require-authorization` to
+check an optional grant and its remaining budget. A configured broken wallet makes `ok` false and exits 2;
 `readOnlyOk` separately reports whether non-wallet read-only checks passed.
 Wallet diagnostics include the resolved file paths, never file contents.
 `signingPrerequisitesOk` reports the checks performed, not

@@ -1,3 +1,30 @@
+# EveryFrame Validator 0.8.6
+
+- Enable signing with `run --submit` alone. Existing services with that flag
+  resume signing after upgrade and restart even when their old grant is
+  missing, expired or exhausted. No renewal is required.
+- To keep a time limit and a submission budget, add `--require-authorization`
+  to the service command before restarting. Use the same flag with `doctor`.
+  [Optional grants](README.md#optional-signing-limits) now default to ten years
+  or 100,000 submissions.
+- Keep the same state directory, hotkey and journal. Check the existing
+  service command and restart one instance. Without `--submit`, the validator
+  stays in dry-run mode. Follow the [Docker updater guide](AUTO-UPDATE.md)
+  before upgrading a host that uses the automatic updater.
+
+## Upgrade an existing Python installation
+
+In the service's Python environment, run the following command and restart the
+existing validator process with its usual configuration.
+
+```bash
+python -m pip install --upgrade https://github.com/everyframe-studio/everyframe-validator/releases/download/v0.8.6/everyframe_validator-0.8.6-py3-none-any.whl
+```
+
+Docker hosts running an older version require a one-time manual upgrade with
+`ghcr.io/everyframe-studio/everyframe-validator:v0.8.6` and the matching host
+updater. The previous updater leaves the running service in place.
+
 # EveryFrame Validator 0.8.5
 
 - Submit weights once and confirm the exact transaction hash through finalized

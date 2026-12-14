@@ -96,4 +96,4 @@ Review state-schema compatibility first. Old code may not read newer state;
 stop and investigate rather than restoring an old journal snapshot.
 
 Signing requires a separately reviewed deployment and the root README's
-explicit wallet/authorization steps. This managed canary cannot enable it.
+wallet configuration and explicit `--submit` flag. This managed canary cannot enable it.

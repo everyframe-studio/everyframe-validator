@@ -1,4 +1,6 @@
 """Pinned chain domains. Never infer mainnet from a wallet, endpoint or netuid."""
+import calendar
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
@@ -6,6 +8,18 @@ import time
 from .rpc import endpoint, options
 
 ROOT = Path(__file__).resolve().parent
+DAY_MS = 86_400_000
+MAX_AUTHORIZATION_YEARS = 10
+
+
+def anniversary_ms(start_ms, years):
+    """Same UTC time on the anniversary, clamping leap day to February 28."""
+    if type(years) is not int or not 1 <= years <= MAX_AUTHORIZATION_YEARS:
+        raise ValueError('invalid authorization period')
+    start = datetime.fromtimestamp(start_ms // 1000, tz=timezone.utc)
+    year = start.year + years
+    day = min(start.day, calendar.monthrange(year, start.month)[1])
+    return int(start.replace(year=year, day=day).timestamp()) * 1000 + start_ms % 1000
 
 
 def rpc_options(domain):
@@ -85,12 +99,23 @@ def check_authorization(path, domain, hotkey, version_key, now=None):
     if p.stat().st_mode & 0o077:
         raise ValueError('mainnet authorization must be owner-only')
     a = json.loads(p.read_text())
+    if not isinstance(a, dict):
+        raise ValueError('invalid mainnet authorization')
     check_record(a, domain)
     now = int(time.time()*1000) if now is None else now
     if (a.get('action') != 'submit-reward-weights' or a.get('validatorHotkey') != hotkey
             or a.get('versionKey') != version_key or type(a.get('expiresAt')) is not int
-            or not now < a['expiresAt'] <= now + 366 * 86400000
             or type(a.get('maxSubmissions')) is not int or not 1 <= a['maxSubmissions'] <= 1000000
             or not isinstance(a.get('id'), str) or not a['id']):
-        raise ValueError('invalid or expired mainnet authorization')
+        raise ValueError('invalid mainnet authorization')
+    if 'issuedAt' in a:
+        issued = a['issuedAt']
+        if (type(issued) is not int or not 0 <= issued <= now
+                or not issued < a['expiresAt'] <= anniversary_ms(issued, MAX_AUTHORIZATION_YEARS)):
+            raise ValueError('invalid mainnet authorization')
+    elif a['expiresAt'] > now + 366 * DAY_MS:
+        # Preserve the original bound for pre-upgrade grants without an issue time.
+        raise ValueError('invalid mainnet authorization')
+    if a['expiresAt'] <= now:
+        raise ValueError('expired mainnet authorization')
     return a

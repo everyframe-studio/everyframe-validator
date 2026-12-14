@@ -214,6 +214,10 @@ def tick(root, *, check=False, get_latest=latest):
             return {'state': 'manual_upgrade_required', 'version': candidate['version']}
         if check: return {'state': 'update_available', **candidate}
         snapshot = read(root / 'snapshot.json')
+        args = snapshot['services'][config['service']]['command']
+        bounded = '--require-authorization' in args
+        if ('--submit' in args) != config['signing'] or (bounded and not config['signing']):
+            raise ValueError('signing_mode_changed')
         cid, info = running(root, config)
         actual = command(['docker', 'exec', cid, 'everyframe-validator', '--version'])
         if actual != current['version']: raise ValueError('running_version_changed')
@@ -231,11 +235,19 @@ def tick(root, *, check=False, get_latest=latest):
         try:
             # The previous process has exited. Offline doctor never signs or rewrites journals.
             result = json.loads(compose(root, config, 'run', '--rm', '--no-deps', config['service'],
-                                        'doctor', '--state-dir', config['stateDir'], '--offline'))
+                                        'doctor', '--state-dir', config['stateDir'], '--offline',
+                                        *(['--require-authorization'] if bounded else [])))
             local = {c.get('name'): c for c in result.get('checks', [])}
+            # Prior versions always required a grant and reported no mode.
+            mode = result.get('signingMode', 'legacy')
+            grant = local.get('authorization', {})
+            remaining = grant.get('remainingSubmissions')
+            grant_ok = grant.get('ok') is True and type(remaining) is int and remaining > 0
+            policy_ok = ((mode == 'submit_flag' and not bounded)
+                         or (mode == 'bounded' and bounded and grant_ok)
+                         or (mode == 'legacy' and not bounded and grant_ok))
             if (not result.get('ok') or (config['signing'] and
-                    (not all(local.get(name, {}).get('ok') is True for name in ('wallet', 'authorization'))
-                     or local['authorization'].get('remainingSubmissions', 0) <= 0))):
+                    (local.get('wallet', {}).get('ok') is not True or not policy_ok))):
                 raise ValueError('candidate_offline_preflight_failed')
             write(root / 'pending.json', {'previous': current, 'candidate': candidate, 'stage': 'starting', 'at': int(time.time())})
             compose(root, config, 'up', '-d', '--no-deps', '--no-build', '--pull', 'never',

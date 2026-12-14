@@ -13,12 +13,12 @@ import sqlite3
 from itertools import chain
 
 from . import cadence, assignment
-from .core.chain_scope import scope, read_network, rpc_options, check_authorization
+from .core.chain_scope import scope, read_network, rpc_options
 from .core.reward_policy import digest, seal_epoch
 from .core.validator import epoch_weight_plan
 from .core.submission import prepare, recover, definitely_not_included, submit_and_confirm
 from .feed import fetch, verify, FeedUnavailable
-from .state import atomic_json, journal_rows, read_private
+from .state import atomic_json, authorization_summary, journal_rows, read_private, signing_grant, recheck_signing
 
 CADENCE = 'chain-epoch-v3'
 MAX_ACCOUNTING_PROBES = 32
@@ -190,15 +190,16 @@ async def available_accounting(client, root, config, domain, view, rows, first, 
 
 
 def reserve(db, run_id, record, consent):
-    """Reuse the transaction journal and its consent cap, atomically deduplicate."""
+    """Atomically reserve the epoch and enforce any optional submission cap."""
     db.execute('BEGIN IMMEDIATE')
     try:
         rows = [(state, json.loads(raw), json.loads(result) if result else {})
                 for state, raw, result in db.execute('SELECT state,record,result FROM weight_runs')]
         if any(state in ('submitting', 'unknown') for state, _, _ in rows):
             raise ValueError('unresolved prior weight submission')
-        if sum(state != 'not_submitted' and r.get('authorizationId') == consent['id']
-               for state, r, _ in rows) >= consent['maxSubmissions']:
+        if consent is not None and sum(
+                state != 'not_submitted' and r.get('authorizationId') == consent['id']
+                for state, r, _ in rows) >= consent['maxSubmissions']:
             raise ValueError('mainnet authorization submission budget exhausted')
         for state, prior, result in rows:
             if definitely_not_included({'state': state, 'record': prior, 'result': result}):
@@ -249,15 +250,14 @@ def check_round(plan, view, s, rows):
     return {'revealRound': round_, 'revealAtMs': at}
 
 
-async def tick(root, config, submit, interval=100, missing='burn', grace=25):
+async def tick(root, config, submit, interval=100, missing='burn', grace=25, *, require_authorization=False):
     import bittensor as bt
     if type(interval) is not int or not 100 <= interval <= 10000 or missing not in ('wait', 'burn'):
         raise ValueError('invalid chain cadence configuration')
     if type(grace) is not int or not 0 <= grace <= 1000:
         raise ValueError('invalid accounting publication grace')
     domain = scope(config['network'], config['netuid'])
-    consent = check_authorization(root / 'authorization.json', domain,
-                                  config['validatorHotkey'], config['versionKey']) if submit else None
+    consent = signing_grant(root, config, require_authorization) if submit else None
     async with bt.Client(network=read_network(domain), **rpc_options(domain), fallback_endpoints=[],
                          archive_endpoints=[], retry_forever=False,
                          policy=bt.Policy(max_fee_tao='0', allowed_netuids=[domain['netuid']])) as client:
@@ -282,6 +282,10 @@ async def tick(root, config, submit, interval=100, missing='burn', grace=25):
             common['observationError'] = 'reward_application_evidence_unavailable'
         if any(r['state'] in ('unknown', 'submitting') for r in rows):
             return {**common, 'state': 'blocked', 'reason': 'uncertain_submission'}
+        if consent is not None:
+            info = authorization_summary(consent, rows)
+            if 'warning' in info:
+                common['authorization'] = info
         # Recovery of an uncertain broadcast still takes precedence. Historical
         # cursors stay intact for audit, but NEVER select current scoring inputs.
         epoch, source = assignment.target(view, s)
@@ -360,14 +364,15 @@ async def tick(root, config, submit, interval=100, missing='burn', grace=25):
         password = read_private(config['walletPasswordFile'])['hotkey'] if config.get('walletPasswordFile') else None
         signer = check_signer(wallet.get_hotkey(password), config['validatorHotkey'])
         del password
-        record['authorizationId'] = consent['id']
+        if consent is not None:
+            record['authorizationId'] = consent['id']
         run_id = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
         with sqlite3.connect(root / 'journal.db') as db:
             db.execute('PRAGMA synchronous=FULL')
             reserve(db, run_id, record, consent)
             broadcast_started = False
             try:
-                check_authorization(root / 'authorization.json', domain, config['validatorHotkey'], config['versionKey'])
+                recheck_signing(root, config, consent)
                 intent = bt.SetWeights(netuid=domain['netuid'], weights=plan['weights'], version_key=config['versionKey'])
                 signed, broadcast = await prepare(client, intent, signer, db, run_id, record['block'],
                     validate_plan=lambda prepared: check_round(prepared, fresh, fresh_s, rows))
@@ -381,7 +386,7 @@ async def tick(root, config, submit, interval=100, missing='burn', grace=25):
                         or make_plan(final) != plan or final['lastUpdate'] != fresh['lastUpdate']
                         or final['pending'] != fresh['pending'] or final['block'] - record['block'] > 15):
                     raise ValueError('chain_changed_before_broadcast')
-                check_authorization(root / 'authorization.json', domain, config['validatorHotkey'], config['versionKey'])
+                recheck_signing(root, config, consent)
                 broadcast_started = True
                 outcome = await submit_and_confirm(client, signed, signer, db, run_id, record)
                 if outcome is None:

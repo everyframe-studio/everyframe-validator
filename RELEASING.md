@@ -63,7 +63,7 @@ This deploys a separate **dry-run canary**, not an upgrade of a signing validato
 Readiness requires a fresh successful accounting iteration after startup, not
 merely a running process. A missing epoch/feed is not ready. Before signing,
 verify the feed and end-to-end canary, review schema compatibility and pending
-submissions, and explicitly authorize the intended wallet. Never restore an
+submissions, and enable `--submit` for the intended wallet. Never restore an
 old journal to roll back code.
 
 References: [GHCR visibility](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry),

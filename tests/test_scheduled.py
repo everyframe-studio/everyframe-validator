@@ -50,9 +50,9 @@ def scheduled_case(profile, chain, monkeypatch, payload, signing):
     return root, config, view, s
 
 
-def run(case, submit=True, missing='burn'):
+def run(case, submit=True, missing='burn', bounded=False):
     return asyncio.run(runner.tick(case[0], submit=submit, weight_cadence='chain',
-                                  weight_interval_blocks=100, missing_accounting=missing))
+                                  weight_interval_blocks=100, missing_accounting=missing, require_authorization=bounded))
 
 
 def advance(case, chain):
@@ -316,7 +316,7 @@ def test_atomic_same_slot_and_same_accounting_rejected(scheduled_case, chain):
     record = {**row['record'], 'block': 4100}
     with sqlite3.connect(scheduled_case[0] / 'journal.db') as db:
         with pytest.raises(ValueError, match='chain epoch already'):
-            scheduled.reserve(db, 'duplicate', record, {'id': record['authorizationId'], 'maxSubmissions': 20})
+            scheduled.reserve(db, 'duplicate', record, None)
 
 
 def test_atomic_report_cannot_be_consumed_in_two_slots(scheduled_case, chain, payload, signing, monkeypatch):
@@ -326,7 +326,7 @@ def test_atomic_report_cannot_be_consumed_in_two_slots(scheduled_case, chain, pa
     record.update(block=4360, chainEpoch=21, chainEpochStart=4320)
     with sqlite3.connect(scheduled_case[0] / 'journal.db') as db:
         with pytest.raises(ValueError, match='accounting epoch already'):
-            scheduled.reserve(db, 'duplicate-report', record, {'id': record['authorizationId'], 'maxSubmissions': 20})
+            scheduled.reserve(db, 'duplicate-report', record, None)
 
 
 def test_pending_owner_epoch_trigger_defers(scheduled_case, chain):
@@ -345,11 +345,35 @@ def test_fee_policy_failure_never_broadcasts(scheduled_case, chain):
 
 def test_authorization_cap_preserved(scheduled_case, chain):
     authorize(scheduled_case[0], scheduled_case[1], maximum=1)
-    run(scheduled_case)
+    run(scheduled_case, bounded=True)
     advance(scheduled_case, chain)
     with pytest.raises(ValueError, match='budget exhausted'):
-        run(scheduled_case)
+        run(scheduled_case, bounded=True)
     assert chain.execute.await_count == 1
+
+
+def test_renew_after_expiry_does_not_repeat_a_commit(scheduled_case, chain):
+    from everyframe_validator.core.chain_scope import anniversary_ms
+    from everyframe_validator.state import atomic_json, read_private
+    import time
+    root = scheduled_case[0]
+    path = root / 'authorization.json'
+    assert run(scheduled_case, bounded=True)['authorization']['warning'] == 'authorization_renewal_due'
+    before = journal_rows(root)
+    grant = read_private(path)
+    atomic_json(path, {**grant, 'expiresAt': 1})
+    with pytest.raises(ValueError, match='expired'):
+        run(scheduled_case, bounded=True)
+    now = int(time.time() * 1000)
+    atomic_json(path, {**grant, 'id': 'new-local-consent', 'issuedAt': now,
+                       'expiresAt': anniversary_ms(now, 10), 'maxSubmissions': 100000})
+    resumed = run(scheduled_case, bounded=True)
+    assert resumed['state'] == 'waiting' and 'authorization' not in resumed
+    assert journal_rows(root)[0]['id'] == before[0]['id']
+    assert chain.execute.await_count == 1
+    advance(scheduled_case, chain)
+    run(scheduled_case, bounded=True)
+    assert chain.execute.await_count == 2
 
 
 @pytest.mark.parametrize('flag', ['block', 'epoch', 'chain'])
@@ -473,3 +497,82 @@ def test_pending_commit_is_not_observed_application():
     result = asyncio.run(application.inspect(None, row, 200, [{'hotkey': hot(1), 'commit_block': 100}]))
     assert result['state'] == 'pending_reveal'
     assert result['alphaSettlementConfirmed'] is False
+
+
+@pytest.mark.parametrize('legacy', ['missing', 'expired', 'malformed', 'exhausted'])
+def test_submit_flag_upgrades_without_grant_or_journal_edits(scheduled_case, chain, legacy):
+    root, config, _, _ = scheduled_case
+    path = root / 'authorization.json'
+    if legacy == 'missing':
+        path.unlink()
+    elif legacy == 'expired':
+        path.write_text(json.dumps({**json.loads(path.read_text()), 'expiresAt': 1}))
+    elif legacy == 'malformed':
+        path.write_text('{')
+    else:
+        authorize(root, config, maximum=1)
+        run(scheduled_case, bounded=True)
+        advance(scheduled_case, chain)
+        with pytest.raises(ValueError, match='budget exhausted'):
+            run(scheduled_case, bounded=True)
+    before = path.read_bytes() if path.exists() else None
+    prior = journal_rows(root)
+    assert run(scheduled_case)['submittedTransaction']
+    assert run(scheduled_case)['state'] == 'waiting'
+    assert chain.execute.await_count == len(prior) + 1
+    assert (path.read_bytes() if path.exists() else None) == before
+    rows = journal_rows(root)
+    assert rows[:len(prior)] == prior
+    assert 'authorizationId' not in rows[-1]['record']
+
+
+def test_profile_change_after_prepare_blocks_broadcast(scheduled_case, chain, monkeypatch):
+    from everyframe_validator.state import atomic_json
+    root, config, _, _ = scheduled_case
+    original = scheduled.prepare
+    async def prepare(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        atomic_json(root / 'config.json', {**config, 'versionKey': config['versionKey'] + 1})
+        return result
+    monkeypatch.setattr(scheduled, 'prepare', prepare)
+    with pytest.raises(ValueError, match='profile_identity_changed'):
+        run(scheduled_case)
+    chain.execute.assert_not_called()
+    assert journal_rows(root)[0]['state'] == 'not_submitted'
+
+
+@pytest.mark.parametrize('flags,expected', [([], False), (['--submit'], True)])
+def test_cli_default_cadence_uses_only_explicit_flag(scheduled_case, chain, monkeypatch, capsys, flags, expected):
+    from everyframe_validator import cli
+    root = scheduled_case[0]
+    (root / 'authorization.json').unlink()
+    monkeypatch.setattr('sys.argv', ['everyframe-validator','run','--state-dir',str(root),'--once',*flags])
+    with pytest.raises(SystemExit) as exit_:
+        cli.main()
+    assert exit_.value.code == 0
+    assert json.loads(capsys.readouterr().out)['submittedTransaction'] is expected
+    assert chain.execute.await_count == int(expected)
+    assert not (root / 'authorization.json').exists()
+
+
+@pytest.mark.parametrize('flags', [['--sub'], ['--require-authorization']])
+def test_short_flags_cannot_enable_signing(scheduled_case, chain, monkeypatch, flags):
+    from everyframe_validator import cli
+    monkeypatch.setattr('sys.argv', ['everyframe-validator','run','--state-dir',str(scheduled_case[0]),'--once',*flags])
+    with pytest.raises(SystemExit) as exit_:
+        cli.main()
+    assert exit_.value.code == 2
+    chain.execute.assert_not_called()
+
+
+def test_explicit_bounded_run_never_falls_back_to_flag(scheduled_case, chain, monkeypatch, capsys):
+    from everyframe_validator import cli
+    root = scheduled_case[0]
+    (root / 'authorization.json').unlink()
+    monkeypatch.setattr('sys.argv', ['everyframe-validator','run','--state-dir',str(root),
+                                     '--submit','--require-authorization','--once'])
+    with pytest.raises(SystemExit) as exit_:
+        cli.main()
+    assert exit_.value.code == 2
+    assert json.loads(capsys.readouterr().out)['code']=='authorization_missing'
+    chain.execute.assert_not_called()
